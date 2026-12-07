@@ -1,8 +1,9 @@
-"""把既有缓存转换成一条策略腿使用的行情，不负责回测或缓存重建。
+"""把电脑里已经存好的历史行情，整理成一条“腿”能直接用的样子。只读文件，不下载、不重新生成。
 
-数据路线：分钟指数 → 时段过滤 → 错位30分钟K线 → 奇数整点2小时K线；
-合约分钟行情走同一相位，避免用一条腿的信号配另一条腿的成交价格。
-缓存中的合约标签按原样保留：郑商所历史年份归一问题不能在这里暗中修正。
+整理路线：每分钟的品种指数价 → 去掉不开市的时间 → 拼成 30 分钟一根的K线 → 再拼成 2 小时一根。
+真实合约（能下单的那种，比如 rb2610）的每分钟价格也用一模一样的切法，
+这样“看信号用的K线”和“下单用的K线”时间对得上。
+文件里合约名字的老问题（郑商所的年份写法）原样保留，这里不偷偷改。
 """
 
 from dataclasses import dataclass
@@ -18,90 +19,91 @@ import pandas as pd
 
 @dataclass
 class MarketData:
-    """进入训练和执行后的内部数据契约；时间索引均使用北京时间、无时区。
+    """一个装好所有行情的大盒子。训练和交易都只从这个盒子里拿数据。时间都是北京时间。
 
-    bars_30m / bars_2h 的每个字段是一张“时间×品种”表；NaN表示这个品种
-    在该时刻没有bar。contract_bars则按真实合约分别存表。不能把两类价格混用。
-    日线和日频辅助表按交易日索引：夜盘通常属于下一个交易日。
+    先分清两种价格：
+    - 指数价：把一个品种所有月份的合约，按“大家手里拿了多少”加权平均出来的一条价格。
+      它很平滑、换月也不跳，适合用来看趋势，但它本身不能买卖。
+    - 合约价：某个具体月份合约（比如 rb2610）真实成交的价格，下单只能用它。
+
+    bars_30m / bars_2h 里的每张表：一行是一个时间点，一列是一个品种。
+    格子是空的（NaN）表示那个品种那会儿没开市，千万不能当成 0。
+    “交易日”和日历上的日子不一样：晚上的夜盘算作第二天的交易日。
     """
 
-    # 本腿参与研究的品种代码及遍历顺序，例如('rb', 'cu', 'm')。
-    # 品种指商品类别；具体月份合约另存于main_contracts等字段。
+    # 这条腿要看的品种名单，比如 ('rb', 'cu', 'm')。rb 是“螺纹钢”这个品种，
+    # 具体是哪个月份的合约另外记在 main_contracts 里。
     pool: Tuple[str, ...]
 
-    # 分钟指数聚合成的30min行情：键为open/high/low/close/atr。
-    # 每张表的行是名义bar结束时间、列是品种；价格和ATR均为该指数的报价单位。
-    # 本腿相位为δ时，真实窗口结束时间=名义标签+δ分钟；NaN表示该品种此刻无bar。
+    # 30 分钟一根的指数K线，里面有 open 开盘、high 最高、low 最低、close 收盘、atr 平时晃多大。
+    # 每根K线用它“结束的时间”当名字。错开 δ 分钟的腿，真正结束时间是名字再加 δ 分钟。
     bars_30m: Dict[str, pd.DataFrame]
 
-    # 从上面的30min行情聚合出的2h指数行情，同样包含OHLC和ATR。
-    # 2h桶在奇数整点结束；用于Entry特征、训练标签和Danger决策。
+    # 把上面的 30 分钟K线再拼成 2 小时一根，结束在 01、11、13、15、23 这类单数整点。
+    # 入场模型、危险模型和每次“想一想要不要动”都看这个。
     bars_2h: Dict[str, pd.DataFrame]
 
-    # 行=交易日、列=品种，值为该交易日最后一个非空30min指数收盘价。
-    # 用于计算日线趋势Root、Episode和日线反向退出，不能当作真实合约成交价。
+    # 每个交易日的收盘价（一行一天，一列一个品种），取那天最后一根 30 分钟K线的收盘。
+    # 用来判断有没有趋势、连跌三天要不要走。这是指数价，不是能成交的价格。
     daily_close: pd.DataFrame
 
-    # 与daily_close同形、同价格单位。沿用旧策略的“日ATR”定义：
-    # 将日收盘同时作为high/low/close计算ATR20，实质为绝对日收盘变化的EMA。
-    # 用于把日均线偏离量归一化，并非通常由完整日OHLC计算的ATR。
+    # 和 daily_close 一样大的表，叫“日ATR”，但算法比较特别：只用了收盘价，
+    # 所以其实是“每天收盘比前一天变了多少”的平均。只用来给“离均线多远”当尺子。
     daily_atr: pd.DataFrame
 
-    # 与daily_close同形，值为过去60个日收盘的简单均值MA60。
-    # 配合daily_atr构造aligned_ma_dev；广播为入场特征前还会滞后一交易日。
+    # 和 daily_close 一样大的表：最近 60 天收盘价的平均值，也就是 60 日均线。
+    # 和 daily_atr 一起算 aligned_ma_dev，用之前还会往后挪一天，只看昨天的。
     daily_ma: pd.DataFrame
 
-    # 行=交易日、列=品种，值为当日使用的主力合约标签，例如'rb2610'。
-    # 缓存构建时已整体滞后一交易日并向后填充，读取后不要再次shift。
+    # 每天每个品种该拿的“主力合约”名字，比如 'rb2610'。主力就是大家交易最多的那个月份。
+    # 文件里已经往后挪过一天了（今天用的是昨天选出来的），读进来以后不要再挪。
     main_contracts: pd.DataFrame
 
-    # 与main_contracts同形、同滞后口径，值为次主力合约标签。
-    # 和主力组成候选pair；beta权重和整数手数规则决定实际是否持有两腿。
+    # 和上面一样，但记的是“第二热门”的合约，叫次主力。
+    # 主力和次主力凑成一对，最后两个都买还是只买一个，要看后面算出来的比例和手数。
     second_contracts: pd.DataFrame
 
-    # 行=交易日、列=品种的布尔表，True表示当天满足连续40日流动性条件。
-    # 这是未滞后的日频结果；predict_entry会shift(1)后用于当日入场过滤。
+    # 每天每个品种“够不够热闹”：True 表示连续 40 天成交额和持仓额都超过 1 亿元。
+    # 这里还是当天的结果；真正用来决定能不能买时，会挪一天只看昨天。
     liquidity: pd.DataFrame
 
-    # 合约标签→该合约的30min OHLC表，索引与本腿指数使用同一相位标签。
-    # 例如contract_bars['rb2610']；用于执行约束及子合约止损触发判断。
-    # 缓存仅保留旧策略抽取的合约窗口，不代表所有合约的完整生命周期。
+    # 每个真实合约自己的 30 分钟K线，比如 contract_bars['rb2610']。切法和指数完全一样。
+    # 用来判断止损有没有碰到。文件里只存了一部分合约的一部分日子，不是每个合约的一辈子。
     contract_bars: Dict[str, pd.DataFrame]
 
-    # (具体合约标签, 交易日)→(涨停价, 跌停价)，价格采用该合约的报价单位。
-    # 用于发单和补单前的触板检查；缺失价格仍为NaN，按原规则不拦截。
+    # (合约名, 交易日) → (涨停价, 跌停价)。价格涨到涨停或跌到跌停时，策略不下单。
+    # 查不到的就是空的，按老规矩不拦。
     limits: Dict[Tuple[str, pd.Timestamp], Tuple[float, float]]
 
-    # 合约标签→以交易日为索引的剩余到期天数序列，单位为自然日。
-    # 执行层用它判断是否低于roll_days；缺失到期信息不触发这一类换月。
+    # 合约名 → 每个交易日这个合约离到期还剩几天（按日历天数）。
+    # 剩的天数少于 roll_days 时会考虑换月；查不到就不因为这个原因换。
     days_to_expiry: Dict[str, pd.Series]
 
-    # 品种代码→(每手合约乘数, 最小价格跳动tick)。
-    # 价格×乘数×手数得到名义金额；tick用于被动挂价，不能与合约乘数混淆。
+    # 品种 → (一手有多大, 价格最小能动多少)。
+    # 例如螺纹钢一手是 10 吨、价格最少动 1 元：价格 × 一手多大 × 手数 = 这笔货值多少钱。
     specs: Dict[str, Tuple[float, float]]
 
-    # 30min名义时间标签→所属交易日，索引与bars_30m一致，值为Timestamp或NaT。
-    # 夜盘可映射到下一交易日；NaT表示该时刻按日历无法归属有效交易时段。
+    # 每个 30 分钟时间点 → 它属于哪个交易日。夜盘会算到第二天，空的表示那会儿不算任何交易日。
     trade_dates: pd.Series
 
-    # (具体合约标签, 交易日)→该日真实合约收盘价，来自con15中的日末汇总。
-    # 日终用来更新持仓的last_close，为缺少当前bar时提供上一已知价格。
+    # (合约名, 交易日) → 这个合约那天的收盘价（真实合约价）。
+    # 每天收工时记下来，万一后面某根K线这个合约没有价格，就先拿它顶一下。
     daily_contract_close: Dict[Tuple[str, pd.Timestamp], float]
 
-    # 自然日索引的交易日历；slot1/slot2/slot3分别表示凌晨/日盘/夜盘可否交易。
-    # 单元格为'Y'或'N'，供trade_date_of统一处理周末、假日和跨日夜盘。
+    # 交易日历，一行一天。slot1/slot2/slot3 分别写着这天凌晨、白天、晚上开不开市（'Y' 开，'N' 不开）。
+    # 周末、放假、节前没有夜盘，都靠它来判断。
     calendar: pd.DataFrame
 
     def trade_date_of(self, index: pd.DatetimeIndex) -> pd.DatetimeIndex:
-        """模型把日线信息广播到2h轴时，也使用数据入口的同一份交易日历。"""
+        """问一下：这些时间点各自属于哪个交易日？所有地方都用同一本日历回答。"""
         return map_trade_dates(index, self.calendar)
 
 
 def map_trade_dates(index: pd.DatetimeIndex, calendar: pd.DataFrame) -> pd.DatetimeIndex:
-    """沿用旧策略的三个日历slot，把自然时间映射到交易日。
+    """给每个时间点找到它属于哪个交易日。
 
-    slot1=当日凌晨能否交易，slot2=当日日盘能否交易，slot3=当日晚间能否交易。
-    不能简单地给夜盘日期加一天：周末、节假日和节前无夜盘都需要日历。
+    期货晚上也开市（夜盘），但晚上的交易算作“下一个交易日”的。
+    不能简单地加一天：周五晚上的夜盘算下周一，放假前一晚没有夜盘，这些都要查日历。
     """
     times = pd.DatetimeIndex(index)
     natural_days = times.normalize()
@@ -110,18 +112,18 @@ def map_trade_dates(index: pd.DatetimeIndex, calendar: pd.DataFrame) -> pd.Datet
     result = np.full(len(times), np.datetime64('NaT'), dtype='datetime64[ns]')
     minute = times.hour.to_numpy() * 60 + times.minute.to_numpy()
 
-    # 日盘09:00～15:15归当日；保留15:15是原交易日映射的边界定义。
+    # 白天 09:00～15:15 的，就算当天。（15:15 这个边界是老规矩定的）
     day = (minute >= 540) & (minute <= 915) & (slots['slot2'].to_numpy() == 'Y')
     result[day] = natural_days.values[day]
 
-    # 凌晨归“大于等于自然日”的首个交易日，周六凌晨可因此归下周一。
+    # 凌晨 00:00～02:30 的，算“今天或今天以后”最近的那个交易日。周六凌晨就算到下周一。
     early = (minute <= 150) & (slots['slot1'].to_numpy() == 'Y')
     positions = trading_days.searchsorted(natural_days[early], side='left')
     early_rows = np.flatnonzero(early)
     available = positions < len(trading_days)
     result[early_rows[available]] = trading_days.values[positions[available]]
 
-    # 21:00后归“严格大于自然日”的首个交易日；其余时段留作NaT，不生成决策。
+    # 晚上 21:00 以后的，算“明天或更晚”最近的那个交易日。其他时间不属于任何交易日，留空。
     night = (minute >= 1260) & (slots['slot3'].to_numpy() == 'Y')
     positions = trading_days.searchsorted(natural_days[night], side='right')
     night_rows = np.flatnonzero(night)
@@ -132,15 +134,19 @@ def map_trade_dates(index: pd.DatetimeIndex, calendar: pd.DataFrame) -> pd.Datet
 
 def atr_by_variety(high: pd.DataFrame, low: pd.DataFrame,
                    close: pd.DataFrame) -> pd.DataFrame:
-    """按每品种自己的有效bar计算ATR20，保持原策略的EMA定义和空值传播。"""
+    """算每个品种的 ATR，也就是“平时一根K线大概晃多大”。
+
+    每根K线先看它晃了多大（最高减最低，或者和上一根收盘比跳了多少，取最大的那个），
+    再做一个“越近的K线越重要”的平均（span=20）。每个品种只用自己有价格的K线来算。
+    """
     atr = pd.DataFrame(np.nan, index=close.index, columns=close.columns)
     for variety in close.columns:
-        prices = close[variety].dropna()  # 联合时间轴的其他品种bar不计入本品种窗口。
+        prices = close[variety].dropna()  # 只留这个品种自己开市的K线，别的品种开市不算数。
         previous_close = prices.shift(1)
         high_prices = high[variety].reindex(prices.index)
         low_prices = low[variety].reindex(prices.index)
         true_range = (high_prices - low_prices).abs()
-        # 依次where而非改成DataFrame.max，保留原实现首根bar的NaN处理。
+        # 一步一步比大小，而不是一次取最大，是为了和老代码第一根K线的结果一模一样。
         true_range = true_range.where(
             true_range >= (high_prices - previous_close).abs(),
             (high_prices - previous_close).abs())
@@ -154,14 +160,16 @@ def atr_by_variety(high: pd.DataFrame, low: pd.DataFrame,
 def load_cache(cache_dir: Path, phase_minutes: int = 0,
                varieties: Optional[Iterable[str]] = None,
                start: Optional[str] = None, end: Optional[str] = None) -> MarketData:
-    """只读加载一条策略腿所需数据，默认沿用现有2012～2026-09-02数据窗口。
+    """把一条腿要用的行情从文件里读出来，装进 MarketData 这个大盒子。默认读 2012 年到 2026-09-02。
 
-    phase_minutes取0、3、…、27，分别代表原策略十条腿。选择少数品种方便阅读
-    和局部验证，但会改变pooled训练样本、ATR参考中位数和组合机会，不能当全池等价结果。
-    start/end控制输入数据范围，包含warm-up；start不是“开始交易”的时间开关。
-    .pkl只能使用自己信任的数据文件，函数不会下载原始行情或调用旧项目模块。
+    phase_minutes 是“这条腿把 30 分钟K线往后错开几分钟”，只能是 0、3、6……27，一共 10 条腿。
+    错开的好处是：10 条腿的K线切口各不一样，结果不会全押在某一种切法的运气上。
+    只选几个品种适合读代码、试一试；但模型是所有品种的样本放在一起学的，
+    品种变了学出来的东西也会变，所以结果不能当作全部品种的正式结果。
+    start/end 是读数据的范围，前面一段要拿来“热身”算指标，不是“从这天开始交易”。
+    .pkl 文件打开时可以运行里面的东西，所以只打开你自己信得过的文件。
     """
-    # 外部参数在此边界一次校验；内部计算依靠上述MarketData契约，不层层重复检查。
+    # 外面传进来的东西在门口检查一次，后面就不再到处检查了。
     if phase_minutes not in range(0, 30, 3):
         raise ValueError('phase_minutes必须为0、3、6、…、27之一')
     cache_dir = Path(cache_dir)
@@ -179,11 +187,14 @@ def load_cache(cache_dir: Path, phase_minutes: int = 0,
     calendar = calendar.set_index('date').sort_index()
     specs = {v: (float(contract_book[v]['unit']), float(contract_book[v]['tick'])) for v in pool}
 
-    # 多处读取缓存，统一的read_pickle仅负责I/O，不混入清洗、回退或缓存重建。
+    # 好几个地方都要读文件，这个小帮手只管“打开文件读出来”，不做别的事。
     def read_pickle(name):
         with (cache_dir / name).open('rb') as file:
             return pickle.load(file)
 
+    # 每类品种一天里开市的时间段，用“一天里的第几分钟”表示，左边算、右边不算。
+    # 540=09:00、901=15:01、1260=21:00、1381=23:01、1440=24:00、61=01:01、151=02:31。
+    # day 只有白天；night 加晚上到 23:00；long 到凌晨 01:00；longest 到凌晨 02:30。
     session_ranges = {
         'day': ((540, 901),),
         'night': ((540, 901), (1260, 1381)),
@@ -191,7 +202,7 @@ def load_cache(cache_dir: Path, phase_minutes: int = 0,
         'longest': ((540, 901), (1260, 1440), (0, 151)),
     }
 
-    # 同一个交易时段掩码同时用于指数和合约，端点与原默认TS_SESSION_FILTER=1一致。
+    # 把不在开市时间里的那几分钟去掉（数据里偶尔有不该出现的价格）。指数和合约用同一把剪刀。
     def session_mask(times, variety):
         minute = times.hour.to_numpy() * 60 + times.minute.to_numpy()
         keep = np.zeros(len(times), dtype=bool)
@@ -199,7 +210,7 @@ def load_cache(cache_dir: Path, phase_minutes: int = 0,
             keep |= (minute >= lower) & (minute < upper)
         return keep
 
-    # 一次加载分钟指数；仅保留信号计算需要的OHLC，oi没有参与该策略的特征。
+    # 读入每分钟的指数价。只要开盘、最高、最低、收盘这四样，持仓量这个策略用不到。
     panels = read_pickle('index_1m.pkl')['panels']
     index_times = panels['close'].index
     if not index_times.is_monotonic_increasing or not index_times.is_unique:
@@ -209,8 +220,9 @@ def load_cache(cache_dir: Path, phase_minutes: int = 0,
         raise ValueError(f'指数缓存缺字段：{sorted(missing_fields)}')
     offset = pd.Timedelta(minutes=phase_minutes)
     bars_30m = {}
+    # 拼K线的规矩：开盘取第一分钟的、最高取最高的、最低取最低的、收盘取最后一分钟的。
     aggregation = {'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last'}
-    # 逐字段取出并释放大面板，避免把完整指数再复制出一整套。
+    # 一样一样地拿出来处理，处理完就扔掉，免得电脑内存一下子被占满。
     for field, method in aggregation.items():
         source = panels.pop(field)
         source = source.loc[(source.index >= first_time) & (source.index < last_time), list(pool)]
@@ -218,14 +230,18 @@ def load_cache(cache_dir: Path, phase_minutes: int = 0,
         source = source.where(keep)
         sampled = source.resample('30min', closed='right', label='right',
                                   offset=offset).agg(method)
-        # 原策略保留整半点“名义标签”，实际相位窗口结束时间为标签+offset。
+        # 每 30 分钟装一袋，袋子先往后错开 δ 分钟；袋子上贴的名字再减回 δ，
+        # 所以名字总是 09:30、10:00 这样的整点或半点，但袋子里真正装的分钟是错开的。
         sampled.index = sampled.index - offset
         bars_30m[field] = sampled
     del panels, source, keep
+    # 所有品种都没有价格的时间点直接删掉。
     active_rows = ~bars_30m['close'].isna().all(axis=1)
     bars_30m = {field: frame.loc[active_rows] for field, frame in bars_30m.items()}
 
-    # (t+1h).ceil(2h)-1h把2h桶放在01/03/11/13/15/23等奇数整点。
+    # 把 30 分钟K线按时间分组，拼成 2 小时K线。这个算式让每组都结束在 01、03、11、13、15、23 这种单数整点。
+    # 例如 09:30～11:00 的四根拼成“11:00”那一根；中午休市，所以 11:30 那一根自己就是“13:00”。
+    # 错开 δ 分钟的腿，开盘时会多出一根只有 δ 分钟长的小K线，它也会自己成为一根“2 小时K线”。
     two_hour_key = (bars_30m['close'].index + pd.Timedelta(hours=1)).ceil('2h') - pd.Timedelta(hours=1)
     bars_2h = {field: bars_30m[field].groupby(two_hour_key).agg(method).sort_index()
                for field, method in aggregation.items()}
@@ -234,24 +250,25 @@ def load_cache(cache_dir: Path, phase_minutes: int = 0,
 
     trade_dates = pd.Series(map_trade_dates(bars_30m['close'].index, calendar),
                            index=bars_30m['close'].index, name='trade_date')
-    # 每个交易日取该品种最后非空收盘，而不是按自然日最后一分钟聚合。
+    # 每个交易日的收盘价：取这个品种那天最后一根有价格的 30 分钟K线的收盘。按交易日分，不按日历日分。
     daily_close = bars_30m['close'].groupby(trade_dates).last().sort_index()
-    # 沿用原策略的“日ATR”：high/low也传日收盘，实质为日收盘变化绝对值的EMA。
+    # “日ATR”：最高、最低、收盘都塞同一个收盘价进去，所以算出来就是“每天收盘变了多少”的平均。
     daily_atr = atr_by_variety(daily_close, daily_close, daily_close)
     daily_ma = daily_close.apply(lambda prices: prices.rolling(60).mean())
 
-    # 这些日频映射已在缓存构建时shift(1)，此处不能再次shift或更改合约标签。
+    # 每天该拿哪两个合约、品种够不够热闹，这两张表都是以前算好存起来的。
+    # 合约那张已经往后挪过一天了，这里不能再挪，也不能改合约名字。
     maps = read_pickle('main2_day.pkl')
     main_contracts = maps['main'].reindex(columns=list(pool))
     second_contracts = maps['second'].reindex(columns=list(pool))
     liquidity = read_pickle('liquidity_mask.pkl').reindex(columns=list(pool))
 
-    # 合约分钟缓存是旧策略抽取过的窗口子集：不假设包含所有合约完整生命周期。
+    # 真实合约的每分钟价格。文件里只存了一部分合约、一部分日子，不是全部。
     contracts_1m = read_pickle('con1m_day.pkl')
     lower_to_variety = {v.lower(): v for v in pool}
     contract_bars = {}
     for symbol in list(contracts_1m):
-        source = contracts_1m.pop(symbol)  # resample后立即释放该合约分钟表。
+        source = contracts_1m.pop(symbol)  # 拿出来一个处理一个，处理完就扔掉，省内存。
         prefix = re.match(r'[A-Za-z]+', symbol).group().lower()
         if prefix not in lower_to_variety:
             continue
@@ -261,14 +278,14 @@ def load_cache(cache_dir: Path, phase_minutes: int = 0,
         source = source.loc[mask]
         if source.empty:
             continue
-        # 当前策略不使用合约OI作为bar内信号，主力选择已经存于日频映射。
+        # 和指数一样切成错开 δ 分钟的 30 分钟K线。合约的持仓量这里用不到。
         sampled = source.resample('30min', closed='right', label='right',
                                   offset=offset).agg(aggregation)
         sampled.index = sampled.index - offset
         contract_bars[symbol] = sampled.loc[~sampled.isna().all(axis=1)]
     del contracts_1m, source, sampled
 
-    # con15的名字保留了来源周期，实际daily已是每合约每日收盘/OI汇总。
+    # con15 这个名字里的 15 是老名字，里面这里只用到“每个合约每天的收盘价”。
     daily_contracts = read_pickle('con15.pkl')['daily']
     daily_contracts = daily_contracts.loc[daily_contracts['variety'].isin(pool)]
     daily_contract_close = {
@@ -277,7 +294,7 @@ def load_cache(cache_dir: Path, phase_minutes: int = 0,
                                       daily_contracts['close'])
     }
 
-    # 涨跌停原本按合约和交易日查询；缺失值保留NaN，由交易规则决定是否拦截。
+    # 涨停价和跌停价：按“哪个合约、哪一天”来查。查不到的留空，后面按老规矩不拦。
     limits_frame = read_pickle('limits_day.pkl').drop_duplicates(['symbol', 'trade_date'])
     wanted_symbols = set(daily_contracts['symbol']) | set(contract_bars)
     limits_frame = limits_frame.loc[limits_frame['symbol'].isin(wanted_symbols)]
@@ -285,7 +302,7 @@ def load_cache(cache_dir: Path, phase_minutes: int = 0,
               for symbol, day, up, down in limits_frame[
                   ['symbol', 'trade_date', 'up_limit', 'down_limit']].itertuples(index=False, name=None)}
 
-    # 到期天数是外部每日事实，转换一次后执行器直接按symbol/day取值。
+    # 每个合约每天离到期还剩几天。先整理成“合约名 → 每天剩几天”，后面直接查。
     expiry_frame = read_pickle('ttm_day.pkl')
     expiry_frame = expiry_frame.loc[expiry_frame['symbol'].isin(wanted_symbols)]
     days_to_expiry = {
